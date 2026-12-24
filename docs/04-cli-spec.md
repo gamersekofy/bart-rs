@@ -86,6 +86,12 @@ Done.
 The `covers` line is the calendar's window, not `feed_info.txt`'s — see
 `03-data-sources.md`.
 
+The offered release is always the **active** one. If BART's permalink points
+at a future or expired release, the tool inspects the dated archive links on
+BART's GTFS page, selects the active archive, and verifies the downloaded
+archive's calendar covers today before installing it. `--check` reports that
+active release too.
+
 ```
 $ bart-rs update --check
 Checking https://www.bart.gov/dev/schedules/google_transit.zip

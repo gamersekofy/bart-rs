@@ -61,7 +61,7 @@
       packages = forEachSupportedSystem ({ pkgs }: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "bart-rs";
-          version = "0.1.0";
+          version = "0.1.1";
 
           # The flake source is the git tree, so `Cargo.lock` must be tracked.
           src = ./.;

@@ -636,6 +636,28 @@ impl Feed {
                     continue;
                 }
 
+                if departing {
+                    // GTFS `pickup_type = 1` means "no pickup": a train
+                    // passes through or alights here but nobody boards.
+                    if stop_time.pickup_type == Some(1) {
+                        continue;
+                    }
+                    // The final stop of a multi-stop trip is where riders
+                    // get off; it is not a departure. A one-stop trip is not
+                    // dropped, because then the trip would vanish entirely.
+                    if let Some(trip_stops) = self.stop_times_by_trip.get(&trip.trip_id)
+                        && trip_stops.len() > 1
+                    {
+                        let last_sequence = trip_stops
+                            .iter()
+                            .map(|i| self.stop_times[*i].stop_sequence)
+                            .max();
+                        if Some(stop_time.stop_sequence) == last_sequence {
+                            continue;
+                        }
+                    }
+                }
+
                 let time = if departing {
                     stop_time.departure_time.or(stop_time.arrival_time)
                 } else {
@@ -655,7 +677,12 @@ impl Feed {
                     trip_id: trip.trip_id.clone(),
                     route_id: trip.route_id.clone(),
                     route_short_name: route.and_then(|r| r.short_name.clone()),
-                    headsign: trip.trip_headsign.clone(),
+                    // A stop-level headsign applies to this stop only; it
+                    // takes precedence over the trip's overall destination.
+                    headsign: stop_time
+                        .stop_headsign
+                        .clone()
+                        .or_else(|| trip.trip_headsign.clone()),
                     platform_id: Some(stop_time.stop_id.clone()),
                     platform_code,
                     service_id: trip.service_id.clone(),

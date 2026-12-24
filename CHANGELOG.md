@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-24
+
+### Added
+
+- `update::release_coverage`, `Release::coverage`, and
+  `Release::is_active_on` expose the coverage window encoded in BART's
+  versioned release filename, so callers can inspect or check a release
+  without downloading it.
+
+### Fixed
+
+- **A future feed release can no longer replace the active schedule.** BART
+  switched the `google_transit.zip` permalink to the 2027-01-11 → 2027-08-06
+  release weeks before it started, while the active archive through
+  2027-01-10 was still linked from the GTFS developer page (whose anchor text
+  was stale). Update probing now checks the redirect target's filename
+  coverage and falls back to the dated archive URLs linked from that page,
+  ignoring anchor text. `download_latest` and `ensure_current` also verify
+  the downloaded archive's calendar coverage before installing anything, so
+  a future or expired archive is rejected and a working local feed is left
+  untouched.
+- **`departures_from` no longer lists a trip's final stop or stops with
+  `pickup_type = 1`.** A one-stop trip is still kept so it does not vanish
+  entirely; arrivals still include final stops and no-pickup stops.
+- **`arrivals_at` and `departures_from` now prefer `stop_headsign` over
+  `trip_headsign`.** BART populates the stop-level headsign on many stop
+  times to show the destination for that stop, and the trip-level fallback
+  remains for stop times without one.
+
 ## [0.1.0] — 2026-10-21
 
 The first release. This is a rewrite of the project from the ground up: the
@@ -66,5 +95,6 @@ repository.
   `update` command and the realtime fetchers. **Downstream consumers need to
   re-resolve their lockfiles** to pick this up.
 
-[Unreleased]: https://github.com/gamersekofy/bart-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/gamersekofy/bart-rs/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/gamersekofy/bart-rs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/gamersekofy/bart-rs/releases/tag/v0.1.0

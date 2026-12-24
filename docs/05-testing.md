@@ -29,20 +29,21 @@ Live next to the code they test. Cover the pure functions:
 | `schedule::current_service_date` | 02:00 Pacific → **previous** date · 04:00 → previous date · 04:01 → same date · 23:59 → same date |
 | `schedule::fmt_gtfs_time` | 91800 → `"25:30:00"`; human form → `"01:30:00 (+1d)"` |
 | `realtime` extraction | alert text falls back 11 → 6 → 10 → 5 |
+| `update` release selection | versioned filename coverage parsing; GTFS page `href` extraction ignores stale link text; future permalink loses to active archive; unstarted releases are never selected; inactive downloaded coverage is rejected |
 
 ### Integration tests — `tests/*.rs`
 
-These use the public library API and the committed fixtures. There are 124
+These use the public library API and the committed fixtures. There are 132
 tests in total; they run offline and take well under a second.
 
 | File | Covers |
 | --- | --- |
 | `tests/parse_tests.rs` | one test per GTFS table: parse the fixture, assert field values, assert the row count |
 | `tests/schema_drift_tests.rs` | the old 10-column `stops.txt` and the current 11-column one both parse to the same `Stop` shape; the `plc_url` alias works |
-| `tests/schedule_tests.rs` | `service_ids_for` across a weekday, a Saturday, a Sunday, a holiday exception (added), and a holiday exception (removed) |
+| `tests/schedule_tests.rs` | `service_ids_for` across a weekday, a Saturday, a Sunday, a holiday exception (added), and a holiday exception (removed); departures exclude final stops and no-pickup stops while keeping one-stop trips; `stop_headsign` overrides `trip_headsign` for arrivals and departures |
 | `tests/feed_tests.rs` | `routes_serving`, `stations_on_route`, `arrivals_at`, `departures_from`, `fare`, `station_of`, `find_stops` |
 | `tests/coverage_tests.rs` | the coverage window comes from the calendar, not from `feed_info.txt`; a current feed is not reported as expired |
-| `tests/release_tests.rs` | two releases with the same `feed_version` are still different releases; the release is recovered from `state.json` |
+| `tests/release_tests.rs` | two releases with the same `feed_version` are still different releases; the release is recovered from `state.json`; filename coverage parses and an inactive future release is rejected |
 | `tests/colour_tests.rs` | a hex route colour becomes a true-colour escape, and never the white fallback; escape sequences do not count towards a column's width |
 | `tests/platform_tests.rs` | an arrival carries the platform number as well as the id; the label is the number; a train the realtime feed is not tracking is not reported as on time |
 | `tests/doc_tests.rs` | every relative link in the documentation points at a file that exists; every anchor points at a heading that exists; the README uses only absolute links, because crates.io rewrites relative ones against a base it derives itself; the changelog names the current version; the licence is declared and the file is present; the declared MSRV is not below the floor of the edition |

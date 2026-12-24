@@ -5,8 +5,13 @@
 //! comparing versions can never detect a new feed. The release is
 //! identified by the file the permalink redirects to, whose name encodes
 //! the coverage window and a release counter.
+//!
+//! The permalink can also point at a *future* release before the active one
+//! has expired, so the filename's coverage window is parsed and checked
+//! before a release is trusted.
 
-use bart_rs::update::{Release, UpdateState, release_name};
+use bart_rs::update::{Release, UpdateState, release_coverage, release_name};
+use chrono::NaiveDate;
 
 /// The URL of the release that was current in January 2026.
 const OLD_URL: &str =
@@ -98,4 +103,28 @@ fn a_state_with_no_source_url_knows_no_release() {
         ..UpdateState::default()
     };
     assert!(state.release().is_none());
+}
+
+#[test]
+fn release_coverage_is_parsed_from_the_versioned_filename() {
+    let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let (start, end) = release_coverage("google_transit_20260810-20270108_v06.zip")
+        .expect("the versioned filename encodes its window");
+    assert_eq!((start, end), (date(2026, 8, 10), date(2027, 1, 8)));
+
+    let new = release(NEW_URL);
+    assert_eq!(new.coverage(), Some((date(2026, 8, 10), date(2027, 1, 8))));
+    assert!(new.is_active_on(date(2026, 12, 24)));
+    assert!(!new.is_active_on(date(2025, 12, 24)));
+    assert!(!new.is_active_on(date(2027, 1, 11)));
+
+    // A future release does not cover today.
+    let future = release(
+        "https://www.bart.gov/sites/default/files/2026-12/\
+         google_transit_20270111-20270806_v01.zip",
+    );
+    assert!(!future.is_active_on(date(2026, 12, 24)));
+    assert!(future.is_active_on(date(2027, 1, 11)));
+
+    assert_eq!(release_coverage("google_transit.zip"), None);
 }

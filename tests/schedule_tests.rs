@@ -141,6 +141,82 @@ fn departures_use_the_departure_time() {
 }
 
 #[test]
+fn departures_do_not_include_a_trips_final_stop() {
+    let feed = fixture_feed();
+    let weekday = date(2026, 10, 19);
+
+    // Trip 1002 ends at M16-1, so it arrives there but does not depart.
+    // Trip 1001 only passes through M16-1 on its way to Y10-1.
+    let departures = feed.departures_from("M16-1", weekday, 0);
+    let ids: Vec<&str> = departures.iter().map(|d| d.trip_id.as_str()).collect();
+    assert!(ids.contains(&"1001"), "{ids:?}");
+    assert!(!ids.contains(&"1002"), "{ids:?}");
+    assert!(!ids.contains(&"1005"), "{ids:?}");
+
+    let arrivals = feed.arrivals_at("M16-1", weekday, 0);
+    let arrival_ids: Vec<&str> = arrivals.iter().map(|a| a.trip_id.as_str()).collect();
+    assert!(arrival_ids.contains(&"1002"), "{arrival_ids:?}");
+}
+
+#[test]
+fn a_one_stop_trip_is_not_removed_from_departures() {
+    let feed = fixture_feed();
+    // 2026-10-24 is a Saturday; trip 1003 is SATURDAY-only and has one stop.
+    let saturday = date(2026, 10, 24);
+    let departures = feed.departures_from("M16-1", saturday, 0);
+    let ids: Vec<&str> = departures.iter().map(|d| d.trip_id.as_str()).collect();
+    assert!(ids.contains(&"1003"), "{ids:?}");
+}
+
+#[test]
+fn departures_skip_stops_with_no_pickup() {
+    let feed = fixture_feed();
+    let weekday = date(2026, 10, 19);
+
+    // Trip 1005 has pickup_type = 1 at A10-1, so nobody can board it there.
+    // It still arrives there and is listed as an arrival.
+    let departures = feed.departures_from("A10-1", weekday, 0);
+    let departure_ids: Vec<&str> = departures.iter().map(|d| d.trip_id.as_str()).collect();
+    assert!(!departure_ids.contains(&"1005"), "{departure_ids:?}");
+
+    let arrivals = feed.arrivals_at("A10-1", weekday, 0);
+    let arrival_ids: Vec<&str> = arrivals.iter().map(|a| a.trip_id.as_str()).collect();
+    assert!(arrival_ids.contains(&"1005"), "{arrival_ids:?}");
+}
+
+#[test]
+fn a_stop_headsign_overrides_the_trip_headsign() {
+    let feed = fixture_feed();
+    let weekday = date(2026, 10, 19);
+
+    // Trip 1001's trip_headsign is SF Int'l Airport, but its A10-1 stop
+    // carries stop_headsign "Antioch". The override applies to both
+    // arrivals and departures at that stop.
+    let arrival = feed
+        .arrivals_at("A10-1", weekday, 0)
+        .into_iter()
+        .find(|a| a.trip_id == "1001")
+        .expect("trip 1001 arrives at A10-1");
+    assert_eq!(arrival.headsign.as_deref(), Some("Antioch"));
+
+    let departure = feed
+        .departures_from("A10-1", weekday, 0)
+        .into_iter()
+        .find(|d| d.trip_id == "1001")
+        .expect("trip 1001 departs A10-1");
+    assert_eq!(departure.headsign.as_deref(), Some("Antioch"));
+
+    // At M16-1 the same trip has no stop_headsign, so it falls back to the
+    // trip's overall headsign.
+    let intermediate = feed
+        .arrivals_at("M16-1", weekday, 0)
+        .into_iter()
+        .find(|a| a.trip_id == "1001")
+        .expect("trip 1001 arrives at M16-1");
+    assert_eq!(intermediate.headsign.as_deref(), Some("SF Int'l Airport"));
+}
+
+#[test]
 fn the_current_service_date_rolls_over_after_midnight() {
     use chrono::TimeZone;
 

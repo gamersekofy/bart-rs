@@ -26,7 +26,21 @@ use crate::paths;
 ///
 /// The response is a `301` to a versioned file whose name encodes the
 /// coverage window; the redirect is followed automatically.
+///
+/// BART sometimes points this permalink at a *future* release before the
+/// current one has expired. Do not trust the redirect on its own: see
+/// [`probe_release`] and [`FEED_PAGE_URL`].
 pub const FEED_URL: &str = "https://www.bart.gov/dev/schedules/google_transit.zip";
+
+/// BART's GTFS developer page, which links to the dated archive that is
+/// actually current.
+///
+/// When the permalink points at a future or expired release, the active
+/// archive URL is taken from this page instead. Only the linked archive
+/// URLs are trusted — the page's link text has been wrong before.
+pub const FEED_PAGE_URL: &str = "https://www.bart.gov/schedules/developers/gtfs";
+
+const BART_ORIGIN: &str = "https://www.bart.gov";
 
 /// The tables a BART feed is expected to contain.
 pub const EXPECTED_TABLES: [&str; 18] = crate::attributes::TABLE_NAMES;
@@ -85,6 +99,20 @@ impl Release {
     pub fn label(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.url)
     }
+
+    /// The coverage window encoded in the release's filename, if it has one.
+    pub fn coverage(&self) -> Option<(NaiveDate, NaiveDate)> {
+        self.name
+            .as_deref()
+            .and_then(release_coverage)
+            .or_else(|| release_coverage(&self.url))
+    }
+
+    /// Whether the release's filename says it covers `date`.
+    pub fn is_active_on(&self, date: NaiveDate) -> bool {
+        self.coverage()
+            .is_some_and(|(start, end)| start <= date && date <= end)
+    }
 }
 
 /// The name of the release a URL points at.
@@ -93,6 +121,38 @@ pub fn release_name(url: &str) -> Option<String> {
         .next()
         .filter(|name| !name.is_empty())
         .map(str::to_string)
+}
+
+/// The coverage window encoded in a versioned release filename.
+///
+/// BART names releases `google_transit_YYYYMMDD-YYYYMMDD_vNN.zip`, where the
+/// two dates are the service window. Returns `None` for anything that does
+/// not have that shape, including the unfinished `google_transit.zip`
+/// permalink.
+pub fn release_coverage(name: &str) -> Option<(NaiveDate, NaiveDate)> {
+    let file = name
+        .rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(name);
+    let rest = file.strip_prefix("google_transit_")?;
+    let (start, rest) = rest.split_once('-')?;
+    let (end, suffix) = rest.split_once('_')?;
+
+    if start.len() != 8 || end.len() != 8 {
+        return None;
+    }
+
+    let revision = suffix.strip_suffix(".zip")?.strip_prefix('v')?;
+    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let start = helper::parse_gtfs_date(start)?;
+    let end = helper::parse_gtfs_date(end)?;
+    Some((start, end))
 }
 
 /// The bookkeeping the tool keeps about the installed feed.
@@ -193,54 +253,17 @@ pub fn client() -> Result<reqwest::blocking::Client> {
         })
 }
 
-/// Download the current feed without installing it.
-pub fn download_latest(client: &reqwest::blocking::Client) -> Result<DownloadedFeed> {
-    let response = client.get(FEED_URL).send().map_err(|e| Error::Http {
-        url: FEED_URL.to_owned(),
-        source: e,
-    })?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(Error::HttpStatus {
-            url: FEED_URL.to_owned(),
-            status: status.as_u16(),
-        });
-    }
-
-    let source_url = response.url().to_string();
-    let last_modified = response
-        .headers()
-        .get(reqwest::header::LAST_MODIFIED)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let bytes = response
-        .bytes()
-        .map_err(|e| Error::Http {
-            url: FEED_URL.to_owned(),
-            source: e,
-        })?
-        .to_vec();
-
-    let (version, feed_info) = read_feed_info(&bytes)?;
-    let coverage = coverage_from_archive(&bytes);
-
-    Ok(DownloadedFeed {
-        bytes,
-        source_url,
-        version,
-        feed_info,
-        coverage,
-        last_modified,
-    })
+/// The current service date in Pacific time.
+///
+/// Coverage windows are service-day dates, so this uses the same 04:00
+/// rollover as the schedule queries. Between midnight and 04:00 the active
+/// feed is still the one covering yesterday's service day.
+fn today_service_date() -> NaiveDate {
+    crate::schedule::current_service_date(crate::schedule::now_pacific())
 }
 
-/// Ask the server which release it is offering, without downloading it.
-///
-/// A `HEAD` request follows the permalink's redirect to the versioned file
-/// and reports the name and modification time of that file, which is enough
-/// to tell whether the installed feed is still the current one.
-pub fn probe_release(client: &reqwest::blocking::Client) -> Result<Release> {
+/// Ask the permalink where it redirects, without downloading the feed.
+fn probe_permalink(client: &reqwest::blocking::Client) -> Result<Release> {
     let response = client.head(FEED_URL).send().map_err(|e| Error::Http {
         url: FEED_URL.to_owned(),
         source: e,
@@ -266,6 +289,274 @@ pub fn probe_release(client: &reqwest::blocking::Client) -> Result<Release> {
         url,
         last_modified,
     })
+}
+
+/// Fetch BART's GTFS developer page, which links to the dated archives.
+fn fetch_feed_page(client: &reqwest::blocking::Client) -> Result<String> {
+    let response = client.get(FEED_PAGE_URL).send().map_err(|e| Error::Http {
+        url: FEED_PAGE_URL.to_owned(),
+        source: e,
+    })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::HttpStatus {
+            url: FEED_PAGE_URL.to_owned(),
+            status: status.as_u16(),
+        });
+    }
+
+    let bytes = response.bytes().map_err(|e| Error::Http {
+        url: FEED_PAGE_URL.to_owned(),
+        source: e,
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The dated archive URLs linked from the GTFS developer page.
+///
+/// Only `href` values whose filename has BART's versioned release shape are
+/// considered. Link text is deliberately ignored: BART has left stale
+/// "Starting …" labels pointing at the active archive.
+fn archive_links(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut search_from = 0;
+
+    while let Some(relative) = html[search_from..].find("href=") {
+        let attr_start = search_from + relative;
+        let mut value_start = attr_start + "href=".len();
+        let bytes = html.as_bytes();
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        let Some(&quote) = bytes.get(value_start) else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            search_from = value_start;
+            continue;
+        }
+        let content_start = value_start + 1;
+        let Some(end_relative) = html[content_start..].find(quote as char) else {
+            break;
+        };
+        let content_end = content_start + end_relative;
+        let raw = html[content_start..content_end].trim();
+
+        if raw.contains("google_transit_")
+            && release_coverage(raw).is_some()
+            && let Some(url) = resolve_archive_url(raw)
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+
+        search_from = content_end + 1;
+    }
+
+    urls
+}
+
+/// Turn an archive link from the GTFS page into an absolute BART URL.
+fn resolve_archive_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        Some(format!("{BART_ORIGIN}{raw}"))
+    } else if let Some(rest) = raw.strip_prefix("http://www.bart.gov/") {
+        Some(format!("https://www.bart.gov/{rest}"))
+    } else if let Some(rest) = raw.strip_prefix("//www.bart.gov/") {
+        Some(format!("https://www.bart.gov/{rest}"))
+    } else if raw.starts_with("https://") {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Pick the release that should be installed on `today`.
+///
+/// A release whose filename window covers today wins. If none does (BART's
+/// filename end date can be a couple of days before the calendar's last
+/// service day), the most recently ended release that has already started
+/// is used; that is the one that may still be covering the weekend.
+///
+/// Releases that have not started yet are never selected here. That is what
+/// stops a prematurely switched permalink from replacing an active feed
+/// with a future one.
+fn choose_active_release(candidates: &[Release], today: NaiveDate) -> Option<Release> {
+    let parsed: Vec<(&Release, NaiveDate, NaiveDate)> = candidates
+        .iter()
+        .filter_map(|release| release.coverage().map(|(start, end)| (release, start, end)))
+        .collect();
+
+    let covering = parsed
+        .iter()
+        .filter(|(_, start, end)| *start <= today && today <= *end)
+        .max_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)))
+        .map(|(release, _, _)| (*release).clone());
+    if covering.is_some() {
+        return covering;
+    }
+
+    parsed
+        .iter()
+        .filter(|(_, start, _)| *start <= today)
+        .max_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)))
+        .map(|(release, _, _)| (*release).clone())
+}
+
+/// Ask for the `Last-Modified` header on a dated archive.
+fn head_last_modified(client: &reqwest::blocking::Client, url: &str) -> Result<Option<String>> {
+    let response = client.head(url).send().map_err(|e| Error::Http {
+        url: url.to_owned(),
+        source: e,
+    })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::HttpStatus {
+            url: url.to_owned(),
+            status: status.as_u16(),
+        });
+    }
+
+    Ok(response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string))
+}
+
+/// Resolve the release that covers `today`.
+///
+/// The permalink is asked first with a `HEAD`. If its redirect points at a
+/// release that covers `today`, that is the answer. If it points at a
+/// future or expired release, the GTFS developer page is read for its dated
+/// archive links and the active one is chosen. A `HEAD` on the chosen
+/// archive gets its modification time for tie-breaking.
+fn resolve_release_at(client: &reqwest::blocking::Client, today: NaiveDate) -> Result<Release> {
+    let permalink = probe_permalink(client).ok();
+    if let Some(release) = &permalink
+        && release.is_active_on(today)
+    {
+        return Ok(release.clone());
+    }
+
+    let html = fetch_feed_page(client)?;
+    let mut candidates: Vec<Release> = archive_links(&html)
+        .into_iter()
+        .map(|url| Release {
+            name: release_name(&url),
+            url,
+            last_modified: None,
+        })
+        .collect();
+    if let Some(release) = permalink {
+        candidates.push(release);
+    }
+
+    let mut selected = choose_active_release(&candidates, today).ok_or_else(|| {
+        Error::msg(format!(
+            "no active BART GTFS release covers {today}; refusing to use a future or expired feed"
+        ))
+    })?;
+
+    if selected.last_modified.is_none() {
+        selected.last_modified = head_last_modified(client, &selected.url).ok().flatten();
+    }
+
+    Ok(selected)
+}
+
+/// Refuse to install a feed whose calendar does not cover `today`.
+fn ensure_active_coverage(
+    coverage: Option<(NaiveDate, NaiveDate)>,
+    today: NaiveDate,
+) -> Result<()> {
+    match coverage {
+        Some((start, end)) if start <= today && today <= end => Ok(()),
+        Some((start, end)) => Err(Error::msg(format!(
+            "the downloaded feed covers {start} to {end}, not {today}; \
+             refusing to install an inactive feed"
+        ))),
+        None => Err(Error::msg(
+            "the downloaded feed has no calendar coverage; refusing to install it",
+        )),
+    }
+}
+
+/// Fetch one resolved release and check that its calendar covers `today`.
+fn download_release(
+    client: &reqwest::blocking::Client,
+    release: &Release,
+    today: NaiveDate,
+) -> Result<DownloadedFeed> {
+    let response = client.get(&release.url).send().map_err(|e| Error::Http {
+        url: release.url.clone(),
+        source: e,
+    })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::HttpStatus {
+            url: release.url.clone(),
+            status: status.as_u16(),
+        });
+    }
+
+    let source_url = response.url().to_string();
+    let last_modified = response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| release.last_modified.clone());
+    let bytes = response
+        .bytes()
+        .map_err(|e| Error::Http {
+            url: release.url.clone(),
+            source: e,
+        })?
+        .to_vec();
+
+    let (version, feed_info) = read_feed_info(&bytes)?;
+    let coverage = coverage_from_archive(&bytes);
+    ensure_active_coverage(coverage, today)?;
+
+    Ok(DownloadedFeed {
+        bytes,
+        source_url,
+        version,
+        feed_info,
+        coverage,
+        last_modified,
+    })
+}
+
+/// Download the feed that covers today, without installing it.
+///
+/// The permalink is resolved first, with a fallback to the dated archive
+/// linked from BART's GTFS page when the permalink points at a future or
+/// expired release. The archive's actual calendar coverage is checked
+/// before the feed is returned, so an inactive release is rejected rather
+/// than handed to the installer.
+pub fn download_latest(client: &reqwest::blocking::Client) -> Result<DownloadedFeed> {
+    let today = today_service_date();
+    let release = resolve_release_at(client, today)?;
+    download_release(client, &release, today)
+}
+
+/// Ask BART which release is currently active, without downloading the feed.
+///
+/// A `HEAD` request follows the permalink redirect and reports the release
+/// it points at. If that release's filename does not cover today — BART
+/// switches the permalink to the next release early — the dated archive
+/// linked from the GTFS developer page is inspected and the active one is
+/// returned instead.
+///
+/// A future or expired release is never returned as the offered release.
+pub fn probe_release(client: &reqwest::blocking::Client) -> Result<Release> {
+    resolve_release_at(client, today_service_date())
 }
 
 /// Read one of the GTFS tables out of a zipped feed.
@@ -631,10 +922,13 @@ pub fn ensure_current_with(
     let mut state = read_state()?;
     let local = state.release();
 
-    // A HEAD request tells us which release is on offer without paying for
-    // the feed. If it fails, we cannot tell whether an update is needed, so
-    // the safest thing is to leave the installed feed alone.
-    let remote = match probe_release(client) {
+    let today = today_service_date();
+
+    // A HEAD request tells us which release is currently active without
+    // paying for the feed. If the permalink points at a future or expired
+    // release, probing falls back to the dated archive on BART's GTFS page.
+    // If that fails, the safest thing is to leave the installed feed alone.
+    let remote = match resolve_release_at(client, today) {
         Ok(release) => release,
         Err(e) => {
             return Ok(UpdateOutcome::Unreachable {
@@ -654,7 +948,10 @@ pub fn ensure_current_with(
         });
     }
 
-    let download = download_latest(client)?;
+    // The download itself is also checked against the archive's calendar
+    // before anything on disk is touched, so an inactive release cannot
+    // replace a working installed feed.
+    let download = download_release(client, &remote, today)?;
 
     let archive = store_archive(&download.bytes, download.version.as_deref())?;
 
@@ -675,11 +972,139 @@ pub fn ensure_current_with(
         last_modified: download.last_modified.clone(),
     })?;
 
+    let installed_release = Release {
+        url: download.source_url.clone(),
+        name: release_name(&download.source_url),
+        last_modified: download.last_modified.clone(),
+    };
+
     Ok(UpdateOutcome::Updated {
-        release: Some(remote),
+        release: Some(installed_release),
         bytes: archive
             .metadata()
             .map(|m| m.len() as usize)
             .unwrap_or(download.bytes.len()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+    }
+
+    fn release(url: &str) -> Release {
+        Release {
+            url: url.to_string(),
+            name: release_name(url),
+            last_modified: None,
+        }
+    }
+
+    #[test]
+    fn release_coverage_parses_the_versioned_filename() {
+        assert_eq!(
+            release_coverage("google_transit_20260810-20270108_v06.zip"),
+            Some((date(2026, 8, 10), date(2027, 1, 8)))
+        );
+        assert_eq!(
+            release_coverage(
+                "https://www.bart.gov/sites/default/files/2026-12/\
+                 google_transit_20270111-20270806_v01.zip"
+            ),
+            Some((date(2027, 1, 11), date(2027, 8, 6)))
+        );
+        assert_eq!(release_coverage("google_transit.zip"), None);
+        assert_eq!(
+            release_coverage("google_transit_20260230-20270108_v01.zip"),
+            None
+        );
+        assert_eq!(
+            release_coverage("google_transit_20260810-20270108.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn archive_links_reads_href_values_not_link_text() {
+        let html = r#"
+            <p>Current archive until Jan 10th, 2027</p>
+            <a href="/sites/default/files/2026-12/google_transit_20260810-20270108_v06.zip"
+               title="google_transit_20270111-20270806_v01.zip">Starting Jan 11th, 2027</a>
+            <a href='http://www.bart.gov/sites/default/files/2026-12/google_transit_20260810-20270108_v06.zip'>dupe</a>
+            <a href="/dev/schedules/google_transit.zip">permalink</a>
+        "#;
+        assert_eq!(
+            archive_links(html),
+            vec![
+                "https://www.bart.gov/sites/default/files/2026-12/\
+                 google_transit_20260810-20270108_v06.zip"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_future_permalink_does_not_beat_an_active_archive() {
+        let active = release(
+            "https://www.bart.gov/sites/default/files/2026-12/\
+             google_transit_20260810-20270108_v06.zip",
+        );
+        let future = release(
+            "https://www.bart.gov/sites/default/files/2026-12/\
+             google_transit_20270111-20270806_v01.zip",
+        );
+        let today = date(2026, 12, 24);
+
+        assert_eq!(
+            choose_active_release(&[future, active.clone()], today),
+            Some(active)
+        );
+    }
+
+    #[test]
+    fn a_release_that_has_not_started_is_never_selected() {
+        let future = release(
+            "https://www.bart.gov/sites/default/files/2026-12/\
+             google_transit_20270111-20270806_v01.zip",
+        );
+        let today = date(2026, 12, 24);
+        assert_eq!(choose_active_release(&[future], today), None);
+    }
+
+    #[test]
+    fn an_already_started_release_is_used_past_the_filename_end_date() {
+        let active = release(
+            "https://www.bart.gov/sites/default/files/2026-12/\
+             google_transit_20260810-20270108_v06.zip",
+        );
+        let future = release(
+            "https://www.bart.gov/sites/default/files/2026-12/\
+             google_transit_20270111-20270806_v01.zip",
+        );
+        // Jan 9 is after the active filename's Jan 8 end date, but the
+        // archive's calendar still covers the weekend and the future feed
+        // has not started.
+        assert_eq!(
+            choose_active_release(&[future, active.clone()], date(2027, 1, 9)),
+            Some(active)
+        );
+    }
+
+    #[test]
+    fn inactive_downloaded_coverage_is_rejected() {
+        let today = date(2026, 12, 24);
+        assert!(
+            ensure_active_coverage(Some((date(2026, 8, 10), date(2027, 1, 10))), today).is_ok()
+        );
+        assert!(
+            ensure_active_coverage(Some((date(2027, 1, 11), date(2027, 8, 6))), today).is_err()
+        );
+        assert!(
+            ensure_active_coverage(Some((date(2026, 1, 1), date(2026, 8, 30))), today).is_err()
+        );
+        assert!(ensure_active_coverage(None, today).is_err());
+    }
 }

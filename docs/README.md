@@ -42,11 +42,13 @@ have each caused a bug at least once.
 1. **Never index GTFS rows by column position.** The `stops.txt` schema has
    already changed once, from 10 columns to 11. Use header-driven
    deserialization.
-2. **Do not trust `feed_info.txt`.** Its dates describe the *previous*
-   release, and its `feed_version` is the same in every release. Take the
-   coverage window from the calendar, and identify a release by the
-   versioned filename the permalink redirects to. See
-   [03-data-sources.md](03-data-sources.md).
+2. **Do not trust `feed_info.txt` or the schedule permalink alone.** Its
+   dates describe the *previous* release, and its `feed_version` is the same
+   in every release; the permalink can also redirect to a *future* release
+   before the active one expires. Take the coverage window from the
+   calendar, identify a release by its versioned filename, verify that
+   window covers today, and fall back to the active dated archive linked
+   from BART's GTFS page. See [03-data-sources.md](03-data-sources.md).
 3. **Do not trust the `Content-Type` header on the realtime feeds.** They
    are mislabelled `text/html` and serve protobuf. See
    [03-data-sources.md](03-data-sources.md).
@@ -64,6 +66,11 @@ have each caused a bug at least once.
    promise to consumers, and it is enforced by a CI job that builds the
    crate with exactly that toolchain. See
    [06-decisions.md](06-decisions.md) D25 and D27.
+7. **Do not treat every stop time as a departure.** A trip's final stop and
+   stops with `pickup_type = 1` are not departures, and a stop-level
+   `stop_headsign` overrides the trip headsign for both arrivals and
+   departures. See [02-data-model.md](02-data-model.md) and
+   [06-decisions.md](06-decisions.md) D30.
 
 ## Out of scope
 

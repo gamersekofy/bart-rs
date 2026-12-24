@@ -11,9 +11,10 @@ cache fresh.
 https://www.bart.gov/dev/schedules/google_transit.zip
 ```
 
-This is BART's **permalink** — it always serves the current feed. It is *not*
-the same URL as the "schedule download" links on the GTFS developer page,
-which point at dated files.
+This is BART's **permalink**. It is *intended* to always serve the current
+feed, but BART sometimes switches it to a future release early, so it must
+not be trusted on its own. It is also not the same URL as the "schedule
+download" links on the GTFS developer page, which point at dated files.
 
 - Responds `200` with `Content-Type: application/zip`.
 - Issues a `301` to a versioned URL, e.g.
@@ -23,8 +24,10 @@ which point at dated files.
 - No API key, no authentication, no rate-limit headers observed.
 - Cloudflare sits in front of it, so set a descriptive `User-Agent`.
 
-**Always follow the redirect and record the final URL.** The versioned filename
-is the *only* reliable release identifier — see the two findings below.
+**Follow the redirect, record the final URL, and verify the release is
+actually active.** The versioned filename is the *only* reliable release
+identifier — but the redirect target can be a future feed. See the findings
+below.
 
 <a id="feed-info-dates"></a>
 ### ⚠ `feed_info.txt`'s dates describe the previous release
@@ -70,6 +73,45 @@ Both parts change on every release. A `HEAD` request to the permalink
 follows the redirect and reports the final URL and its `Last-Modified`
 header without transferring the body, so checking for a new release costs
 almost nothing.
+
+### ⚠ The permalink can point at a future release before the active one expires
+
+Measured on **2026-12-24**:
+
+- `https://www.bart.gov/dev/schedules/google_transit.zip` redirected to
+  `.../2026-12/google_transit_20270111-20270806_v01.zip`, whose coverage
+  window was **2027-01-11 → 2027-08-06** — a future feed.
+- BART's GTFS page, `https://www.bart.gov/schedules/developers/gtfs`, linked
+  `.../2026-12/google_transit_20260810-20270108_v06.zip`, whose calendar
+  actually runs **2026-08-10 → 2027-01-10** — the active feed.
+- The page's anchor text said `Starting Jan 11th, 2027` while its `href`
+  pointed at the active archive through 2027-01-08. The link text was stale
+  or wrong; only the archive URL was useful.
+
+Following the permalink blindly therefore installs a feed that cannot serve
+today, and replacing an active local feed with it breaks the tool.
+
+**Resolution rules:**
+
+1. Parse the versioned filename's coverage window
+   (`google_transit_YYYYMMDD-YYYYMMDD_vNN.zip`).
+2. If the permalink's target window covers the current service date in
+   Pacific time (using the same 04:00 rollover as schedule queries), use it.
+3. Otherwise fetch BART's GTFS developer page and inspect the linked archive
+   **URLs** — never the anchor text. Keep URLs whose filename has the
+   versioned release shape.
+4. Choose a candidate whose filename window covers today. If none does (the
+   filename end date can lag the calendar's last weekend day by a couple of
+   days), choose the latest release that has already started; never choose
+   an unstarted future release.
+5. After downloading the chosen archive, parse its actual calendar coverage
+   and refuse to install it unless that window covers today. This is the
+   final guard that prevents a future or expired archive from overwriting a
+   working feed.
+
+Note that the filename window and the calendar window are not identical: the
+active `..._20260810-20270108_v06.zip` filename ends 2027-01-08, but its
+`calendar.txt` covers through 2027-01-10.
 
 ### 2. Realtime trip updates (GTFS-Realtime)
 
@@ -285,8 +327,8 @@ $XDG_DATA_HOME/bart-rs/          (default: ~/.local/share/bart-rs)
   "feed_version": "72",
   "downloaded_at": "2026-10-19T12:00:00Z",
   "last_checked_at": "2026-10-19T12:00:00Z",
-  "source_url": "https://www.bart.gov/sites/default/files/2026-08/google_transit_20260810-20270108_v02.zip",
-  "last_modified": "Tue, 04 Aug 2026 18:23:24 GMT"
+  "source_url": "https://www.bart.gov/sites/default/files/2026-12/google_transit_20260810-20270108_v06.zip",
+  "last_modified": "Mon, 21 Dec 2026 22:33:05 GMT"
 }
 ```
 
@@ -316,16 +358,24 @@ tool manages its own data; the repository carries no feed.
 `bart-rs update` performs, in order:
 
 1. **Probe** the permalink with a `HEAD` request, following redirects, to
-   learn which release is on offer: its versioned filename and its
-   `Last-Modified` header. If the server will not answer a `HEAD`, fall
-   through to step 2 and decide there instead.
-2. **Compare** the offered release against the one recorded in `state.json`.
-   If they match and `--force` was not given, stop: the installed feed is
-   already current. (Never compare `feed_version` — it never changes.)
-3. **Fetch** the permalink with `reqwest` (blocking client, `rustls-tls`).
-   Follow redirects. Capture the final URL and its `Last-Modified` header.
+   learn which release it points at: its versioned filename and its
+   `Last-Modified` header. Check the filename's coverage window against the
+   current Pacific service date. If the permalink points at a future or
+   expired release, fetch BART's GTFS developer page and select the active
+   dated archive from the linked archive **URLs** as described above (never
+   from link text; never an unstarted release). If the active release
+   cannot be determined, leave the installed feed alone.
+2. **Compare** the offered active release against the one recorded in
+   `state.json`. If they match and `--force` was not given, stop: the
+   installed feed is already current. (Never compare `feed_version` — it
+   never changes.)
+3. **Fetch** the resolved active release URL with `reqwest` (blocking client,
+   `rustls-tls`). Follow redirects. Capture the final URL and its
+   `Last-Modified` header.
 4. **Validate** that the payload is a zip archive and contains the 18 expected
-   file names. Fail loudly if BART changed the file set.
+   file names. Also parse its calendar coverage and **refuse to install**
+   unless that window covers today, so a future or expired archive cannot
+   replace a working feed. Fail loudly if BART changed the file set.
 5. **Store** the archive at `archives/<feed_version>.zip`. `feed_version` is
    read from the archive's own `feed_info.txt` — so the archive has to be
    opened before it can be named. (Read `feed_info.txt` out of the zip into
@@ -342,8 +392,8 @@ tool manages its own data; the repository carries no feed.
 8. **Record** `state.json`.
 
 `bart-rs update --check` performs step 1 only, then reports whether the
-offered release differs from the installed one. It does not write anything
-except the `last_checked_at` timestamp.
+active offered release differs from the installed one. It does not write
+anything except the `last_checked_at` timestamp.
 
 <a id="staleness-rules"></a>
 ### Staleness rules

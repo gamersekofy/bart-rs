@@ -955,3 +955,127 @@ failure. Any other file the oracle cannot parse still fails the test.
 exposes a field name that does not appear in the specification. Both are
 documented at the point where they bite: the module doc in
 `src/attributes/rider_categories.rs`, and `docs/05-testing.md`.
+
+---
+
+## D29 — Verify the active feed's coverage and fall back to BART's dated archive
+
+**Status:** Accepted · 2026-12-24
+
+**Context.** D17 identifies releases by the versioned filename the permalink
+redirects to. That is still the right identifier, but it assumed the
+permalink always points at the release that is currently usable. On
+2026-12-24 it did not: `google_transit.zip` redirected to
+`.../google_transit_20270111-20270806_v01.zip`, a feed starting 2027-01-11,
+while BART's GTFS page linked the active
+`.../google_transit_20260810-20270108_v06.zip`, whose calendar covers
+2026-08-10 → 2027-01-10. Meanwhile the page's anchor text said
+`Starting Jan 11th, 2027` even though its `href` was the active archive.
+Following the redirect blindly would install a future feed and break
+departures today; trusting anchor text would trust a label that does not
+match its link.
+
+There is also a second mismatch: the filename's end date is often a couple
+of days before the calendar's last service date (the active v06 filename
+ends 2027-01-08, but its calendar runs through 2027-01-10). A strict
+filename-contains-today check alone would reject the active feed on those
+weekend days.
+
+**Decision.**
+
+1. Parse coverage from the versioned filename, and use the permalink target
+   only when its filename window covers the current Pacific service date.
+2. Otherwise fetch BART's GTFS developer page and extract dated archive
+   **URLs** from `href` attributes — never anchor text. Select the candidate
+   whose filename covers today; if none does, select the latest candidate
+   that has already started. Never select an unstarted future release.
+3. When downloading, parse the archive's actual calendar coverage and
+   refuse to install it unless that window covers today. Validation happens
+   before extraction or installation, so a failed check leaves the installed
+   feed untouched.
+4. Surface filename coverage in the public update API via
+   `release_coverage`, `Release::coverage`, and `Release::is_active_on`.
+
+The fallback applies to `probe_release`, `check_latest`, `download_latest`,
+and `ensure_current`/`ensure_current_with`. A probe that cannot determine
+an active release leaves the installed feed alone rather than downloading
+a future one.
+
+**Why.** The only reliable facts are the archive URLs and their calendars.
+The permalink redirect is a convenience that BART can switch early; the page
+label is stale; the filename is a useful cheap filter but lags the calendar
+at the end of a release by a weekend. Checking the downloaded archive's
+actual calendar is the final guarantee that a working feed cannot be
+replaced by an inactive one.
+
+**Rejected.**
+
+- *Trust the permalink redirect.* Installs the future release observed on
+  2026-12-24.
+- *Trust the GTFS page anchor text.* It contradicted its own `href`.
+- *Only check the filename window.* Would reject the active archive on the
+  final weekend when the filename ends Friday but the calendar includes
+  Saturday/Sunday service.
+- *Install first and let status report `NotYetValid`.* Humans and apps would
+  already have lost the working feed by then.
+- *Add a new release-identity scheme.* The versioned filename still
+  identifies a release; D29 only chooses which identifier is active and
+  validates its coverage.
+
+**Cost.** An extra `GET` of the GTFS developer page when the permalink is
+not filename-active, and an optional `HEAD` on the chosen archive; normal
+relative and absolute `bart.gov` archive URLs are parsed without a new
+dependency. One small public API addition for coverage inspection.
+
+---
+
+## D30 — Departures exclude final/no-pickup stops; stop_headsign beats trip_headsign
+
+**Status:** Accepted · 2026-12-24
+
+**Context.** `arrivals_or_departures` used the same rows for arrivals and
+departures and always copied `trip.trip_headsign`. That produced three
+wrong departure/arrival answers:
+
+1. A trip's final stop appeared as a departure, even though riders can only
+   alight there.
+2. A stop with GTFS `pickup_type = 1` ("no pickup") still appeared in
+   departures.
+3. `stop_times.txt`'s `stop_headsign` — used by BART on 52,038 rows across
+   3,685 trips in the active v06 feed — was ignored in favour of the
+   trip-level `trip_headsign`. A train can show a different destination for
+   a particular stop than its overall trip destination.
+
+**Decision.**
+
+- In `departures_from`, skip a stop time when `pickup_type == 1`, and skip
+  the maximum-`stop_sequence` stop of a trip that has more than one stop.
+  A one-stop trip is kept rather than making the trip disappear entirely.
+- In both `arrivals_at` and `departures_from`, use
+  `stop_time.stop_headsign` when present, falling back to
+  `trip.trip_headsign`.
+- Add fixture-backed regression tests for final-stop exclusion, no-pickup
+  exclusion (arrivals still include it), the one-stop trip, and headsign
+  precedence for arrivals and departures at overridden and non-overridden
+  stops.
+
+**Why.** A departure board should list trains a rider can board; an
+arrival board should list trains that actually arrive. The stop-level
+headsign is the GTFS mechanism for a per-stop destination override and is
+present extensively in BART's feed. Ignoring it shows the wrong destination
+for thousands of stop times.
+
+**Rejected.**
+
+- *Exclude final stops only when there is a final arrival time.* Every row
+  with a time can otherwise look like a departure; the stop sequence is the
+  structural signal.
+- *Drop `pickup_type = 1` rows from arrivals too.* `pickup_type` is about
+  boarding, not alighting; the train still arrives there.
+- *Apply `stop_headsign` only to departures.* BART populates it on stop
+  times generally, and the arrival display should show the same destination
+  a rider sees when boarding there.
+
+**Cost.** One pass over a trip's stop times per candidate departure (small
+because trips have few stops), and fixture rows that exercise `stop_headsign`
+and `pickup_type`.

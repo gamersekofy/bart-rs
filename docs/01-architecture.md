@@ -154,7 +154,8 @@ handled, and it keeps each file small enough to read in one sitting.
 ```
                        ┌──────────────────────────────┐
    bart.gov ──────────▶│ update::download_latest()    │
-   (zip)               │  reqwest blocking + rustls    │
+   (zip)               │  resolve active release,      │
+                       │  reqwest blocking + rustls    │
                        └──────────────┬───────────────┘
                                       │ zip
                                       ▼

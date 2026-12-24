@@ -496,6 +496,18 @@ pub struct StopTime {
 `shape_distance_traveled` is present on every row in BART's feed but is
 optional in the spec; keep it `Option<f64>`.
 
+#### How `stop_times.txt` drives arrivals and departures
+
+- `stop_headsign`, when non-empty, **overrides** `trip_headsign` for that
+  stop in both `arrivals_at` and `departures_from`. BART populates it on
+  many rows (52,038 rows across 3,685 trips in the 2026-12-24 v06 feed), so
+  ignoring it shows the wrong destination at those stops.
+- `departures_from` skips stops with `pickup_type = 1` ("no pickup") and
+  skips the maximum-`stop_sequence` stop of each multi-stop trip. A trip
+  with only one stop time is kept rather than being made to vanish.
+- `arrivals_at` still includes those stops; a final stop or no-pickup stop
+  can be a valid arrival, just not a boarding opportunity.
+
 ### `transfers.txt` — 40 rows, 8 columns
 
 `from_stop_id,to_stop_id,transfer_type,min_transfer_time,from_route_id,to_route_id,from_trip_id,to_trip_id`
@@ -532,7 +544,9 @@ pub struct Transfer {
 `route_id,service_id,trip_id,trip_headsign,direction_id,block_id,shape_id,trip_load_information,wheelchair_accessible,bikes_allowed`
 
 `trip_headsign` is the **destination** the train is heading toward, e.g.
-`"OAK Airport / SF / Daly City"`. `direction_id` is `0` or `1`.
+`"OAK Airport / SF / Daly City"`. It is the fallback for `Arrival::headsign`;
+a non-empty `stop_times.stop_headsign` at the queried stop takes precedence.
+`direction_id` is `0` or `1`.
 `wheelchair_accessible` and `bikes_allowed` are `0`/`1`/`2` (GTFS's three-state
 availability enum).
 

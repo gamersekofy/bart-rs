@@ -123,8 +123,8 @@ The queries are the interesting part:
 | --- | --- |
 | `find_stop(query)` | "balboa park" → the station, by name, id, or code |
 | `find_route(query)` | "Red-S" → the route, by name, id, or code |
-| `arrivals_at(stop, date, from)` | the trains arriving at a stop, from a time onwards |
-| `departures_from(stop, date, from)` | the trains departing from a stop |
+| `arrivals_at(stop, date, from)` | the trains arriving at a stop, from a time onwards; prefers `stop_headsign` and includes final/no-pickup stops |
+| `departures_from(stop, date, from)` | the trains departing from a stop; excludes final stops of multi-stop trips and `pickup_type = 1` stops, and prefers `stop_headsign` |
 | `routes_serving(stop)` | the lines that serve a stop |
 | `stations_on_route(route)` | the stations a route serves, in order |
 | `fare(from, to)` | the fare between two places |
@@ -229,9 +229,9 @@ fn main() -> anyhow::Result<()> {
 
 ## Things that will trip you up
 
-These are the four behaviours that are not obvious from the GTFS
+These are the six behaviours that are not obvious from the GTFS
 specification, and that have each cost a bug in this project. They are all
-in `03-data-sources.md` in more detail.
+in `03-data-sources.md` or `02-data-model.md` in more detail.
 
 ### 1. The coverage window is not in `feed_info.txt`
 
@@ -296,6 +296,32 @@ if arrival.has_update {
 
 The CLI shows `scheduled` in that case, and `on time` only when the feed
 actually said so.
+
+### 5. The permalink can point at a future feed early
+
+`https://www.bart.gov/dev/schedules/google_transit.zip` is documented as a
+permalink to the current feed, but BART can switch it to the next release
+before the current one expires. On 2026-12-24 it redirected to a feed
+starting 2027-01-11 while the active archive ran through 2027-01-10. The
+link text on BART's GTFS page can also contradict its own `href`.
+
+Use `update::ensure_current()`, `update::probe_release()`, or
+`update::download_latest()`. They parse the versioned filename's coverage
+window, fall back to the dated archive linked from BART's GTFS page, and
+verify the downloaded archive's calendar covers today before anything is
+installed. Do not fetch the permalink directly if you care about installing
+an active feed. For diagnostics, `update::release_coverage(name)`,
+`Release::coverage()`, and `Release::is_active_on(date)` expose the filename
+window.
+
+### 6. Departures are not arrivals with a different timestamp
+
+`departures_from` excludes the final stop of each multi-stop trip and stops
+with `pickup_type = 1` ("no pickup"); `arrivals_at` still includes them. A
+one-stop trip is kept in departures so it does not disappear. Both methods
+prefer the stop-level `stop_headsign` over `trip.trip_headsign` when the
+stop time has one, because BART uses it extensively to show a per-stop
+destination override.
 
 ## Building a GUI
 
